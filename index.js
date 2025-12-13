@@ -1,153 +1,108 @@
-// index.js (ESM) — WhatsApp Cloud API webhook → Google Sheet (+ optional reply)
-// Works with: "type": "module" in package.json
-
-import express from "express";
-import fetch from "node-fetch";
+const express = require("express");
+const bodyParser = require("body-parser");
 
 const app = express();
-app.use(express.json({ limit: "2mb" }));
+app.use(bodyParser.json());
 
-const PORT = process.env.PORT || 10000;
+const PORT = process.env.PORT || 3000;
 
-// ENV (set these in Render → Environment Variables)
-const VERIFY_TOKEN = process.env.VERIFY_TOKEN;          // e.g. montecchio_verify
-const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN;      // EAAG...
-const PHONE_NUMBER_ID = process.env.PHONE_NUMBER_ID;    // digits only
-const SHEET_WEBHOOK_URL = process.env.SHEET_WEBHOOK_URL; // https://script.google.com/macros/s/.../exec
+const VERIFY_TOKEN = process.env.VERIFY_TOKEN || "montecchio_verify";
+const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN || "";
+const PHONE_NUMBER_ID = process.env.PHONE_NUMBER_ID || "";
+const SHEET_WEBHOOK_URL = process.env.SHEET_WEBHOOK_URL || "";
 
-// ---------- helpers ----------
-function parseTextToFields(text = "") {
-  const raw = String(text || "").trim();
-  const match = raw.match(/\b\d{7,8}\b/); // IL plates often 7-8 digits
-  const license_plate = match ? match[0] : "";
-  const part_description = match
-    ? raw.replace(match[0], "").replace(/\s+/g, " ").trim()
-    : raw;
+function extractLicenseAndPart(text = "") {
+  const match = text.match(/\b\d{7,8}\b/); // 7-8 ספרות
+  let license_plate = "";
+  let part_description = text.trim();
 
-  return { license_plate, part_description, raw_text: raw };
-}
-
-async function postToSheet(payload) {
-  if (!SHEET_WEBHOOK_URL) {
-    console.log("⚠️ SHEET_WEBHOOK_URL missing");
-    return;
+  if (match) {
+    license_plate = match[0];
+    part_description = text.replace(license_plate, "").trim();
   }
-
-  const r = await fetch(SHEET_WEBHOOK_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-
-  const t = await r.text();
-  console.log("✅ Sheet:", r.status, t);
+  return { license_plate, part_description };
 }
 
-async function sendWhatsAppText(to, body) {
-  if (!WHATSAPP_TOKEN || !PHONE_NUMBER_ID) {
-    console.log("⚠️ WHATSAPP_TOKEN or PHONE_NUMBER_ID missing");
-    return;
-  }
-
-  const url = `https://graph.facebook.com/v22.0/${PHONE_NUMBER_ID}/messages`;
-
-  const r = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${WHATSAPP_TOKEN}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      messaging_product: "whatsapp",
-      to, // e.g. "9725XXXXXXX"
-      type: "text",
-      text: { body },
-    }),
-  });
-
-  const t = await r.text();
-  console.log("✅ WhatsApp send:", r.status, t);
-}
-
-// ---------- routes ----------
-app.get("/", (req, res) => res.status(200).send("ok"));
-
-// Webhook verification (Meta sends GET with hub.* params)
+// ===== WEBHOOK VERIFY (GET) =====
 app.get("/webhook", (req, res) => {
   const mode = req.query["hub.mode"];
   const token = req.query["hub.verify_token"];
   const challenge = req.query["hub.challenge"];
 
-  // Handy manual check in browser:
-  if (!mode && !token && !challenge) return res.status(200).send("webhook ok");
-
-  if (mode === "subscribe" && token && VERIFY_TOKEN && token === VERIFY_TOKEN) {
-    console.log("✅ Webhook verified");
+  if (mode === "subscribe" && token === VERIFY_TOKEN) {
     return res.status(200).send(challenge);
   }
-
-  console.log("❌ Webhook verify failed", { mode, tokenPresent: !!token, verifyPresent: !!VERIFY_TOKEN });
   return res.sendStatus(403);
 });
 
-// Incoming WhatsApp events
+// ===== WEBHOOK RECEIVE (POST) =====
 app.post("/webhook", async (req, res) => {
-  // Always ACK fast
-  res.sendStatus(200);
-
   try {
     const body = req.body;
 
-    const value = body?.entry?.[0]?.changes?.[0]?.value;
+    // תמיד להחזיר 200 מהר כדי שמטא לא תסמן כ-failed
+    res.sendStatus(200);
 
-    // messages (user text)
-    const msg = value?.messages?.[0];
+    const entry = body?.entry?.[0];
+    const change = entry?.changes?.[0];
+    const value = change?.value;
 
-    // statuses (delivery updates) - ignore
-    if (!msg) {
-      console.log("ℹ️ No message payload (maybe status update).");
-      return;
-    }
+    const message = value?.messages?.[0];
+    if (!message) return;
 
-    const from = msg.from || ""; // sender number
+    const from = message.from; // המספר של השולח (ללא +)
     const text =
-      msg.text?.body ||
-      msg.button?.text ||
-      msg.interactive?.button_reply?.title ||
-      msg.interactive?.list_reply?.title ||
+      message?.text?.body ||
+      message?.button?.text ||
+      message?.interactive?.button_reply?.title ||
+      message?.interactive?.list_reply?.title ||
       "";
 
-    const { license_plate, part_description, raw_text } = parseTextToFields(text);
+    const { license_plate, part_description } = extractLicenseAndPart(text);
 
-    const payload = {
-      timestamp: new Date().toISOString(),
-      phone: from,
-      license_plate,
-      part_description,
-      raw_text,
-    };
+    // שולחים לשיט (Google Apps Script webhook)
+    if (SHEET_WEBHOOK_URL) {
+      await fetch(SHEET_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          timestamp: new Date().toISOString(),
+          phone: from,
+          license_plate,
+          part_description,
+          raw_text: text
+        })
+      });
+    }
 
-    console.log("📩 Incoming:", payload);
+    // (אופציונלי) תשובת וואטסאפ אוטומטית
+    if (WHATSAPP_TOKEN && PHONE_NUMBER_ID && from) {
+      const replyText = license_plate
+        ? `קיבלתי ✅\nרכב: ${license_plate}\nחלק: ${part_description || "(לא צוין)"}`
+        : `קיבלתי ✅\nשלחי מספר רישוי (7-8 ספרות) ואז תיאור חלק.`;
 
-    // 1) save to Google Sheet
-    await postToSheet(payload);
-
-    // 2) optional auto-reply (uncomment to enable)
-    // const reply = license_plate
-    //   ? `קיבלתי ✅\nמס׳ רישוי: ${license_plate}\nחלק: ${part_description || "(לא צוין)"}\nהעברתי לנציג.`
-    //   : `קיבלתי ✅\nשלח מס׳ רישוי (7–8 ספרות) ותיאור חלק.`;
-    // await sendWhatsAppText(from, reply);
+      await fetch(`https://graph.facebook.com/v22.0/${PHONE_NUMBER_ID}/messages`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${WHATSAPP_TOKEN}`
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          to: from,
+          type: "text",
+          text: { body: replyText }
+        })
+      });
+    }
   } catch (err) {
-    console.error("🔥 Webhook error:", err);
+    // כבר החזרנו 200, רק לוג
+    console.error("Webhook error:", err);
   }
 });
 
+app.get("/", (req, res) => res.status(200).send("OK"));
+
 app.listen(PORT, () => {
-  console.log(`Server running on ${PORT}`);
-  console.log("ENV check:", {
-    has_VERIFY_TOKEN: !!VERIFY_TOKEN,
-    has_WHATSAPP_TOKEN: !!WHATSAPP_TOKEN,
-    has_PHONE_NUMBER_ID: !!PHONE_NUMBER_ID,
-    has_SHEET_WEBHOOK_URL: !!SHEET_WEBHOOK_URL,
-  });
+  console.log(`Running on ${PORT}`);
 });
